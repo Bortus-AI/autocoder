@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
+import { Routes, Route, useParams, useNavigate, useLocation } from 'react-router-dom'
 import { useQueryClient, useQuery } from '@tanstack/react-query'
-import { useProjects, useFeatures, useAgentStatus, useSettings } from './hooks/useProjects'
+import { useProjects, useFeatures, useAgentStatus, useSettings, useResetProject } from './hooks/useProjects'
 import { useProjectWebSocket } from './hooks/useWebSocket'
 import { useFeatureSound } from './hooks/useFeatureSound'
 import { useCelebration } from './hooks/useCelebration'
@@ -25,15 +26,16 @@ import { ViewToggle, type ViewMode } from './components/ViewToggle'
 import { DependencyGraph } from './components/DependencyGraph'
 import { KeyboardShortcutsHelp } from './components/KeyboardShortcutsHelp'
 import { ThemeSelector } from './components/ThemeSelector'
+import { ResearchProgressView, ResearchResultsView, ReanalyzeCodebaseModal } from './components/research'
 import { ResetProjectModal } from './components/ResetProjectModal'
+import { ReinitializeFeaturesModal } from './components/ReinitializeFeaturesModal'
 import { ProjectSetupRequired } from './components/ProjectSetupRequired'
-import { getDependencyGraph, startAgent } from './lib/api'
-import { Loader2, Settings, Moon, Sun, RotateCcw, BookOpen } from 'lucide-react'
+import { getDependencyGraph, startAgent, checkHasFeatures } from './lib/api'
+import { Loader2, Settings, Moon, Sun, RotateCcw, BookOpen, Microscope } from 'lucide-react'
 import type { Feature } from './lib/types'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
-import { TooltipProvider, Tooltip, TooltipTrigger, TooltipContent } from '@/components/ui/tooltip'
 
 const STORAGE_KEY = 'autoforge-selected-project'
 const VIEW_MODE_KEY = 'autoforge-view-mode'
@@ -43,7 +45,49 @@ const COLLAPSED_DEBUG_PANEL_CLEARANCE = 48
 
 type InitializerStatus = 'idle' | 'starting' | 'error'
 
+// Wrapper component for ResearchProgressView that extracts route params
+function ResearchProgressRoute() {
+  const { projectName } = useParams<{ projectName: string }>()
+  if (!projectName) return null
+  return <ResearchProgressView projectName={projectName} />
+}
+
+// Wrapper component for ResearchResultsView that extracts route params and provides handlers
+function ResearchResultsRoute() {
+  const { projectName } = useParams<{ projectName: string }>()
+  const navigate = useNavigate()
+
+  if (!projectName) return null
+
+  const handleConvertToSpec = () => {
+    // Store the selected project in localStorage so the dashboard picks it up
+    try {
+      localStorage.setItem(STORAGE_KEY, projectName)
+      localStorage.setItem('autoforge-from-research', 'true')
+    } catch {
+      // localStorage not available
+    }
+    // Navigate to the main dashboard which will show the project with spec creation
+    navigate('/', { replace: true })
+  }
+
+  const handleBack = () => {
+    navigate(-1)
+  }
+
+  return (
+    <ResearchResultsView
+      projectName={projectName}
+      onConvertToSpec={handleConvertToSpec}
+      onBack={handleBack}
+    />
+  )
+}
+
 function App() {
+  const navigate = useNavigate()
+  const location = useLocation()
+
   // Initialize selected project from localStorage
   const [selectedProject, setSelectedProject] = useState<string | null>(() => {
     try {
@@ -64,9 +108,14 @@ function App() {
   const [showKeyboardHelp, setShowKeyboardHelp] = useState(false)
   const [isSpecCreating, setIsSpecCreating] = useState(false)
   const [showResetModal, setShowResetModal] = useState(false)
+  const [showReanalyzeModal, setShowReanalyzeModal] = useState(false)
   const [showSpecChat, setShowSpecChat] = useState(false)  // For "Create Spec" button in empty kanban
+  const [fromResearch, setFromResearch] = useState(false)  // True when navigating from research results
   const [specInitializerStatus, setSpecInitializerStatus] = useState<InitializerStatus>('idle')
   const [specInitializerError, setSpecInitializerError] = useState<string | null>(null)
+  const [showReinitializeModal, setShowReinitializeModal] = useState(false)
+  const [pendingYoloMode, setPendingYoloMode] = useState(false)
+  const [existingFeatureInfo, setExistingFeatureInfo] = useState<{ count: number; passing: number } | null>(null)
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
     try {
       const stored = localStorage.getItem(VIEW_MODE_KEY)
@@ -80,6 +129,7 @@ function App() {
   const { data: projects, isLoading: projectsLoading } = useProjects()
   const { data: features } = useFeatures(selectedProject)
   const { data: settings } = useSettings()
+  const resetProject = useResetProject(selectedProject ?? '')
   useAgentStatus(selectedProject) // Keep polling for status updates
   const wsState = useProjectWebSocket(selectedProject)
   const { theme, setTheme, darkMode, toggleDarkMode, themes } = useTheme()
@@ -105,6 +155,22 @@ function App() {
     }
   }, [viewMode])
 
+  // Detect navigation from research results and auto-open spec chat
+  useEffect(() => {
+    if (location.pathname === '/') {
+      try {
+        const flag = localStorage.getItem('autoforge-from-research')
+        if (flag === 'true') {
+          localStorage.removeItem('autoforge-from-research')
+          setFromResearch(true)
+          setShowSpecChat(true)
+        }
+      } catch {
+        // localStorage not available
+      }
+    }
+  }, [location.pathname])
+
   // Play sounds when features move between columns
   useFeatureSound(features)
 
@@ -125,13 +191,27 @@ function App() {
     }
   }, [])
 
+  // Handle starting analysis on existing codebase
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  const handleStartAnalysis = useCallback((projectName: string, _projectDir: string) => {
+    // Navigate to the research progress view
+    navigate(`/research/${encodeURIComponent(projectName)}`)
+  }, [navigate])
+
+  // Handle re-analysis of current project (closes modal and navigates)
+  const handleReanalyzeComplete = useCallback(() => {
+    if (selectedProject) {
+      setShowReanalyzeModal(false)
+      navigate(`/research/${encodeURIComponent(selectedProject)}`)
+    }
+  }, [selectedProject, navigate])
+
   // Handle graph node click - memoized to prevent DependencyGraph re-renders
   const handleGraphNodeClick = useCallback((nodeId: number) => {
     const allFeatures = [
       ...(features?.pending ?? []),
       ...(features?.in_progress ?? []),
-      ...(features?.done ?? []),
-      ...(features?.needs_human_input ?? [])
+      ...(features?.done ?? [])
     ]
     const feature = allFeatures.find(f => f.id === nodeId)
     if (feature) setSelectedFeature(feature)
@@ -182,7 +262,7 @@ function App() {
 
       // E : Expand project with AI (when project selected, has spec and has features)
       if ((e.key === 'e' || e.key === 'E') && selectedProject && hasSpec && features &&
-          (features.pending.length + features.in_progress.length + features.done.length + (features.needs_human_input?.length || 0)) > 0) {
+          (features.pending.length + features.in_progress.length + features.done.length) > 0) {
         e.preventDefault()
         setShowExpandProject(true)
       }
@@ -211,8 +291,8 @@ function App() {
         setShowKeyboardHelp(true)
       }
 
-      // R : Open reset modal (when project selected and agent not running/draining)
-      if ((e.key === 'r' || e.key === 'R') && selectedProject && !['running', 'pausing', 'paused_graceful'].includes(wsState.agentStatus)) {
+      // R : Open reset modal (when project selected and agent not running)
+      if ((e.key === 'r' || e.key === 'R') && selectedProject && wsState.agentStatus !== 'running') {
         e.preventDefault()
         setShowResetModal(true)
       }
@@ -246,7 +326,7 @@ function App() {
   // Combine WebSocket progress with feature data
   const progress = wsState.progress.total > 0 ? wsState.progress : {
     passing: features?.done.length ?? 0,
-    total: (features?.pending.length ?? 0) + (features?.in_progress.length ?? 0) + (features?.done.length ?? 0) + (features?.needs_human_input?.length ?? 0),
+    total: (features?.pending.length ?? 0) + (features?.in_progress.length ?? 0) + (features?.done.length ?? 0),
     percentage: 0,
   }
 
@@ -259,138 +339,136 @@ function App() {
   }
 
   return (
+    <Routes>
+      {/* Research routes */}
+      <Route path="/research/:projectName" element={<ResearchProgressRoute />} />
+      <Route path="/research/:projectName/results" element={<ResearchResultsRoute />} />
+
+      {/* Main dashboard route */}
+      <Route path="*" element={
     <div className="min-h-screen bg-background">
       {/* Header */}
       <header className="sticky top-0 z-50 bg-card/80 backdrop-blur-md text-foreground border-b-2 border-border">
-        <div className="max-w-7xl mx-auto px-4 py-3">
-          <TooltipProvider>
-            {/* Row 1: Branding + Project + Utility icons */}
+        <div className="max-w-7xl mx-auto px-4 py-4">
+          <div className="flex items-center justify-between">
+            {/* Logo and Title */}
             <div className="flex items-center gap-3">
-              {/* Logo and Title */}
-              <div className="flex items-center gap-2 shrink-0">
-                <img src="/logo.png" alt="AutoForge" className="h-9 w-9 rounded-full" />
-                <h1 className="font-display text-2xl font-bold tracking-tight uppercase hidden md:block">
-                  AutoForge
-                </h1>
-              </div>
+              <img src="/logo.png" alt="AutoForge" className="h-9 w-9 rounded-full" />
+              <h1 className="font-display text-2xl font-bold tracking-tight uppercase">
+                AutoForge
+              </h1>
+            </div>
 
-              {/* Project selector */}
+            {/* Controls */}
+            <div className="flex items-center gap-4">
               <ProjectSelector
                 projects={projects ?? []}
                 selectedProject={selectedProject}
                 onSelectProject={handleSelectProject}
                 isLoading={projectsLoading}
                 onSpecCreatingChange={setIsSpecCreating}
+                onStartAnalysis={handleStartAnalysis}
               />
 
-              {/* Spacer */}
-              <div className="flex-1" />
+              {selectedProject && (
+                <>
+                  <AgentControl
+                    projectName={selectedProject}
+                    status={wsState.agentStatus}
+                    defaultConcurrency={selectedProjectData?.default_concurrency}
+                  />
 
-              {/* Ollama Mode Indicator */}
-              {selectedProject && settings?.ollama_mode && (
-                <div
-                  className="hidden sm:flex items-center gap-1.5 px-2 py-1 bg-card rounded border-2 border-border shadow-sm"
-                  title="Using Ollama local models"
-                >
-                  <img src="/ollama.png" alt="Ollama" className="w-5 h-5" />
-                  <span className="text-xs font-bold text-foreground">Ollama</span>
-                </div>
-              )}
+                  <DevServerControl
+                    projectName={selectedProject}
+                    status={wsState.devServerStatus}
+                    url={wsState.devServerUrl}
+                  />
 
-              {/* GLM Mode Badge */}
-              {selectedProject && settings?.glm_mode && (
-                <Badge
-                  className="hidden sm:inline-flex bg-purple-500 text-white hover:bg-purple-600"
-                  title="Using GLM API"
-                >
-                  GLM
-                </Badge>
-              )}
-
-              {/* Utility icons - always visible */}
-              <Tooltip>
-                <TooltipTrigger asChild>
                   <Button
-                    onClick={() => window.open('https://autoforge.cc', '_blank')}
+                    onClick={() => setShowSettings(true)}
                     variant="outline"
                     size="sm"
-                    aria-label="Open Documentation"
+                    title="Settings (,)"
+                    aria-label="Open Settings"
                   >
-                    <BookOpen size={18} />
+                    <Settings size={18} />
                   </Button>
-                </TooltipTrigger>
-                <TooltipContent>Docs</TooltipContent>
-              </Tooltip>
 
+                  <Button
+                    onClick={() => setShowResetModal(true)}
+                    variant="outline"
+                    size="sm"
+                    title="Reset Project (R)"
+                    aria-label="Reset Project"
+                    disabled={wsState.agentStatus === 'running'}
+                  >
+                    <RotateCcw size={18} />
+                  </Button>
+
+                  <Button
+                    onClick={() => setShowReanalyzeModal(true)}
+                    variant="outline"
+                    size="sm"
+                    title="Re-analyze Codebase"
+                    aria-label="Re-analyze Codebase"
+                    disabled={wsState.agentStatus === 'running'}
+                  >
+                    <Microscope size={18} />
+                  </Button>
+
+                  {/* Ollama Mode Indicator */}
+                  {settings?.ollama_mode && (
+                    <div
+                      className="flex items-center gap-1.5 px-2 py-1 bg-card rounded border-2 border-border shadow-sm"
+                      title="Using Ollama local models"
+                    >
+                      <img src="/ollama.png" alt="Ollama" className="w-5 h-5" />
+                      <span className="text-xs font-bold text-foreground">Ollama</span>
+                    </div>
+                  )}
+
+                  {/* GLM Mode Badge */}
+                  {settings?.glm_mode && (
+                    <Badge
+                      className="bg-purple-500 text-white hover:bg-purple-600"
+                      title="Using GLM API"
+                    >
+                      GLM
+                    </Badge>
+                  )}
+                </>
+              )}
+
+              {/* Docs link */}
+              <Button
+                onClick={() => window.open('https://autoforge.cc', '_blank')}
+                variant="outline"
+                size="sm"
+                title="Documentation"
+                aria-label="Open Documentation"
+              >
+                <BookOpen size={18} />
+              </Button>
+
+              {/* Theme selector */}
               <ThemeSelector
                 themes={themes}
                 currentTheme={theme}
                 onThemeChange={setTheme}
               />
 
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    onClick={toggleDarkMode}
-                    variant="outline"
-                    size="sm"
-                    aria-label="Toggle dark mode"
-                  >
-                    {darkMode ? <Sun size={18} /> : <Moon size={18} />}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Toggle theme</TooltipContent>
-              </Tooltip>
+              {/* Dark mode toggle - always visible */}
+              <Button
+                onClick={toggleDarkMode}
+                variant="outline"
+                size="sm"
+                title="Toggle dark mode"
+                aria-label="Toggle dark mode"
+              >
+                {darkMode ? <Sun size={18} /> : <Moon size={18} />}
+              </Button>
             </div>
-
-            {/* Row 2: Project controls - only when a project is selected */}
-            {selectedProject && (
-              <div className="flex items-center gap-3 mt-2 pt-2 border-t border-border/50">
-                <AgentControl
-                  projectName={selectedProject}
-                  status={wsState.agentStatus}
-                  defaultConcurrency={selectedProjectData?.default_concurrency}
-                />
-
-                <DevServerControl
-                  projectName={selectedProject}
-                  status={wsState.devServerStatus}
-                  url={wsState.devServerUrl}
-                />
-
-                <div className="flex-1" />
-
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      onClick={() => setShowSettings(true)}
-                      variant="outline"
-                      size="sm"
-                      aria-label="Open Settings"
-                    >
-                      <Settings size={18} />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>Settings (,)</TooltipContent>
-                </Tooltip>
-
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      onClick={() => setShowResetModal(true)}
-                      variant="outline"
-                      size="sm"
-                      aria-label="Reset Project"
-                      disabled={['running', 'pausing', 'paused_graceful'].includes(wsState.agentStatus)}
-                    >
-                      <RotateCcw size={18} />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>Reset (R)</TooltipContent>
-                </Tooltip>
-              </div>
-            )}
-          </TooltipProvider>
+          </div>
         </div>
       </header>
 
@@ -444,7 +522,6 @@ function App() {
              features.pending.length === 0 &&
              features.in_progress.length === 0 &&
              features.done.length === 0 &&
-             (features.needs_human_input?.length || 0) === 0 &&
              wsState.agentStatus === 'running' && (
               <Card className="p-8 text-center">
                 <CardContent className="p-0">
@@ -460,7 +537,7 @@ function App() {
             )}
 
             {/* View Toggle - only show when there are features */}
-            {features && (features.pending.length + features.in_progress.length + features.done.length + (features.needs_human_input?.length || 0)) > 0 && (
+            {features && (features.pending.length + features.in_progress.length + features.done.length) > 0 && (
               <div className="flex justify-center">
                 <ViewToggle viewMode={viewMode} onViewModeChange={setViewMode} />
               </div>
@@ -526,12 +603,34 @@ function App() {
         />
       )}
 
-      {/* Spec Creation Chat - for creating spec from empty kanban */}
+      {/* Spec Creation Chat - for creating spec from empty kanban or from research results */}
       {showSpecChat && selectedProject && (
         <div className="fixed inset-0 z-50 bg-background">
           <SpecCreationChat
             projectName={selectedProject}
+            fromResearch={fromResearch}
             onComplete={async (_specPath, yoloMode) => {
+              // When coming from research, check if project has existing features
+              if (fromResearch) {
+                try {
+                  const featureInfo = await checkHasFeatures(selectedProject)
+                  if (featureInfo.has_features) {
+                    // Project has existing features - show reinitialize modal
+                    setShowSpecChat(false)
+                    setPendingYoloMode(yoloMode ?? false)
+                    setExistingFeatureInfo({
+                      count: featureInfo.feature_count,
+                      passing: featureInfo.passing_count,
+                    })
+                    setShowReinitializeModal(true)
+                    return
+                  }
+                } catch {
+                  // If check fails, proceed normally (initializer will handle it)
+                }
+              }
+
+              // No existing features or not from research - start agent normally
               setSpecInitializerStatus('starting')
               try {
                 await startAgent(selectedProject, {
@@ -540,6 +639,7 @@ function App() {
                 })
                 // Success — close chat and refresh
                 setShowSpecChat(false)
+                setFromResearch(false)
                 setSpecInitializerStatus('idle')
                 queryClient.invalidateQueries({ queryKey: ['projects'] })
                 queryClient.invalidateQueries({ queryKey: ['features', selectedProject] })
@@ -548,8 +648,8 @@ function App() {
                 setSpecInitializerError(err instanceof Error ? err.message : 'Failed to start agent')
               }
             }}
-            onCancel={() => { setShowSpecChat(false); setSpecInitializerStatus('idle') }}
-            onExitToProject={() => { setShowSpecChat(false); setSpecInitializerStatus('idle') }}
+            onCancel={() => { setShowSpecChat(false); setFromResearch(false); setSpecInitializerStatus('idle') }}
+            onExitToProject={() => { setShowSpecChat(false); setFromResearch(false); setSpecInitializerStatus('idle') }}
             initializerStatus={specInitializerStatus}
             initializerError={specInitializerError}
             onRetryInitializer={() => {
@@ -612,6 +712,56 @@ function App() {
         />
       )}
 
+      {/* Re-analyze Codebase Modal */}
+      {showReanalyzeModal && selectedProject && (
+        <ReanalyzeCodebaseModal
+          isOpen={showReanalyzeModal}
+          projectName={selectedProject}
+          projectPath={selectedProjectData?.path}
+          onClose={() => setShowReanalyzeModal(false)}
+          onStartAnalysis={handleReanalyzeComplete}
+        />
+      )}
+
+      {/* Reinitialize Features Modal - shown after spec creation when project has existing features */}
+      {showReinitializeModal && selectedProject && existingFeatureInfo && (
+        <ReinitializeFeaturesModal
+          isOpen={showReinitializeModal}
+          projectName={selectedProject}
+          existingFeatureCount={existingFeatureInfo.count}
+          passingCount={existingFeatureInfo.passing}
+          onReinitialize={async () => {
+            // Clear features.db by doing a quick reset (preserves spec)
+            await resetProject.mutateAsync(false)
+            // Start agent - since DB is now empty, initializer will run
+            await startAgent(selectedProject, {
+              yoloMode: pendingYoloMode,
+              maxConcurrency: 3,
+            })
+            // Clean up state
+            setShowReinitializeModal(false)
+            setFromResearch(false)
+            setExistingFeatureInfo(null)
+            setPendingYoloMode(false)
+            queryClient.invalidateQueries({ queryKey: ['projects'] })
+            queryClient.invalidateQueries({ queryKey: ['features', selectedProject] })
+            queryClient.invalidateQueries({ queryKey: ['has-features', selectedProject] })
+          }}
+          onKeepFeatures={() => {
+            // Close modal and go to project view with old features
+            setShowReinitializeModal(false)
+            setFromResearch(false)
+            setExistingFeatureInfo(null)
+            setPendingYoloMode(false)
+          }}
+          onCancel={() => {
+            // Return to spec chat
+            setShowReinitializeModal(false)
+            setShowSpecChat(true)
+          }}
+        />
+      )}
+
       {/* Celebration Overlay - shows when a feature is completed by an agent */}
       {wsState.celebration && (
         <CelebrationOverlay
@@ -621,6 +771,8 @@ function App() {
         />
       )}
     </div>
+      } />
+    </Routes>
   )
 }
 

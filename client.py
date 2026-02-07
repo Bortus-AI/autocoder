@@ -21,6 +21,16 @@ from security import SENSITIVE_DIRECTORIES, bash_security_hook
 # Load environment variables from .env file if present
 load_dotenv()
 
+# Default Playwright headless mode - can be overridden via PLAYWRIGHT_HEADLESS env var
+# When True, browser runs invisibly in background (default - saves CPU)
+# When False, browser window is visible (useful for monitoring agent progress)
+DEFAULT_PLAYWRIGHT_HEADLESS = True
+
+# Default browser for Playwright - can be overridden via PLAYWRIGHT_BROWSER env var
+# Options: chrome, firefox, webkit, msedge
+# Firefox is recommended for lower CPU usage
+DEFAULT_PLAYWRIGHT_BROWSER = "firefox"
+
 # Extra read paths for cross-project file access (read-only)
 # Set EXTRA_READ_PATHS environment variable with comma-separated absolute paths
 # Example: EXTRA_READ_PATHS=/Volumes/Data/dev,/Users/shared/libs
@@ -30,7 +40,6 @@ EXTRA_READ_PATHS_VAR = "EXTRA_READ_PATHS"
 # Delegates to the canonical SENSITIVE_DIRECTORIES set in security.py so that
 # this blocklist and the filesystem browser API share a single source of truth.
 EXTRA_READ_PATHS_BLOCKLIST = SENSITIVE_DIRECTORIES
-
 
 def convert_model_for_vertex(model: str) -> str:
     """
@@ -61,6 +70,43 @@ def convert_model_for_vertex(model: str) -> str:
 
     # If already in @ format or doesn't match expected pattern, return as-is
     return model
+
+
+def get_playwright_headless() -> bool:
+    """
+    Get the Playwright headless mode setting.
+
+    Reads from PLAYWRIGHT_HEADLESS environment variable, defaults to True.
+    Returns True for headless mode (invisible browser), False for visible browser.
+    """
+    value = os.getenv("PLAYWRIGHT_HEADLESS", str(DEFAULT_PLAYWRIGHT_HEADLESS).lower()).strip().lower()
+    truthy = {"true", "1", "yes", "on"}
+    falsy = {"false", "0", "no", "off"}
+    if value not in truthy | falsy:
+        print(f"   - Warning: Invalid PLAYWRIGHT_HEADLESS='{value}', defaulting to {DEFAULT_PLAYWRIGHT_HEADLESS}")
+        return DEFAULT_PLAYWRIGHT_HEADLESS
+    return value in truthy
+
+
+# Valid browsers supported by Playwright MCP
+VALID_PLAYWRIGHT_BROWSERS = {"chrome", "firefox", "webkit", "msedge"}
+
+
+def get_playwright_browser() -> str:
+    """
+    Get the browser to use for Playwright.
+
+    Reads from PLAYWRIGHT_BROWSER environment variable, defaults to firefox.
+    Options: chrome, firefox, webkit, msedge
+    Firefox is recommended for lower CPU usage.
+    """
+    value = os.getenv("PLAYWRIGHT_BROWSER", DEFAULT_PLAYWRIGHT_BROWSER).strip().lower()
+    if value not in VALID_PLAYWRIGHT_BROWSERS:
+        print(f"   - Warning: Invalid PLAYWRIGHT_BROWSER='{value}', "
+              f"valid options: {', '.join(sorted(VALID_PLAYWRIGHT_BROWSERS))}. "
+              f"Defaulting to {DEFAULT_PLAYWRIGHT_BROWSER}")
+        return DEFAULT_PLAYWRIGHT_BROWSER
+    return value
 
 
 def get_extra_read_paths() -> list[Path]:
@@ -141,6 +187,7 @@ def get_extra_read_paths() -> list[Path]:
 # overhead and preventing agents from calling tools meant for other roles.
 #
 # Tools intentionally omitted from ALL agent lists (UI/orchestrator only):
+#   feature_get_ready, feature_get_blocked, feature_get_graph,
 #   feature_remove_dependency
 #
 # The ghost tool "feature_release_testing" was removed entirely -- it was
@@ -150,9 +197,6 @@ CODING_AGENT_TOOLS = [
     "mcp__features__feature_get_stats",
     "mcp__features__feature_get_by_id",
     "mcp__features__feature_get_summary",
-    "mcp__features__feature_get_ready",
-    "mcp__features__feature_get_blocked",
-    "mcp__features__feature_get_graph",
     "mcp__features__feature_claim_and_get",
     "mcp__features__feature_mark_in_progress",
     "mcp__features__feature_mark_passing",
@@ -161,22 +205,26 @@ CODING_AGENT_TOOLS = [
     "mcp__features__feature_clear_in_progress",
 ]
 
+# Research MCP tools for codebase analysis
+RESEARCH_MCP_TOOLS = [
+    "mcp__research__research_scan_files",
+    "mcp__research__research_detect_stack",
+    "mcp__research__research_add_finding",
+    "mcp__research__research_get_context",
+    "mcp__research__research_finalize",
+    "mcp__research__research_get_stats",
+]
+
 TESTING_AGENT_TOOLS = [
     "mcp__features__feature_get_stats",
     "mcp__features__feature_get_by_id",
     "mcp__features__feature_get_summary",
-    "mcp__features__feature_get_ready",
-    "mcp__features__feature_get_blocked",
-    "mcp__features__feature_get_graph",
     "mcp__features__feature_mark_passing",
     "mcp__features__feature_mark_failing",
 ]
 
 INITIALIZER_AGENT_TOOLS = [
     "mcp__features__feature_get_stats",
-    "mcp__features__feature_get_ready",
-    "mcp__features__feature_get_blocked",
-    "mcp__features__feature_get_graph",
     "mcp__features__feature_create_bulk",
     "mcp__features__feature_create",
     "mcp__features__feature_add_dependency",
@@ -189,6 +237,41 @@ INITIALIZER_AGENT_TOOLS = [
 ALL_FEATURE_MCP_TOOLS = sorted(
     set(CODING_AGENT_TOOLS) | set(TESTING_AGENT_TOOLS) | set(INITIALIZER_AGENT_TOOLS)
 )
+
+# Playwright MCP tools for browser automation.
+# Full set of tools for comprehensive UI testing including drag-and-drop,
+# hover menus, file uploads, tab management, etc.
+PLAYWRIGHT_TOOLS = [
+    # Core navigation & screenshots
+    "mcp__playwright__browser_navigate",
+    "mcp__playwright__browser_navigate_back",
+    "mcp__playwright__browser_take_screenshot",
+    "mcp__playwright__browser_snapshot",
+
+    # Element interaction
+    "mcp__playwright__browser_click",
+    "mcp__playwright__browser_type",
+    "mcp__playwright__browser_fill_form",
+    "mcp__playwright__browser_select_option",
+    "mcp__playwright__browser_press_key",
+    "mcp__playwright__browser_drag",
+    "mcp__playwright__browser_hover",
+    "mcp__playwright__browser_file_upload",
+
+    # JavaScript & debugging
+    "mcp__playwright__browser_evaluate",
+    # "mcp__playwright__browser_run_code",  # REMOVED - causes Playwright MCP server crash
+    "mcp__playwright__browser_console_messages",
+    "mcp__playwright__browser_network_requests",
+
+    # Browser management
+    "mcp__playwright__browser_resize",
+    "mcp__playwright__browser_wait_for",
+    "mcp__playwright__browser_handle_dialog",
+    "mcp__playwright__browser_install",
+    "mcp__playwright__browser_close",
+    "mcp__playwright__browser_tabs",
+]
 
 # Built-in tools available to agents.
 # WebFetch and WebSearch are included so coding agents can look up current
@@ -205,11 +288,45 @@ BUILTIN_TOOLS = [
 ]
 
 
+def should_use_playwright(testing_mode: str, feature_category: str | None, yolo_mode: bool) -> bool:
+    """
+    Determine if Playwright tools should be included based on testing mode and feature category.
+
+    Args:
+        testing_mode: Testing mode - "full" or "smart"
+        feature_category: Category of the feature (e.g., "API", "UI", "Database")
+        yolo_mode: Whether YOLO mode is enabled (overrides everything)
+
+    Returns:
+        True if Playwright tools should be included, False otherwise
+    """
+    # YOLO mode always disables Playwright
+    if yolo_mode:
+        return False
+
+    # "smart" mode only uses Playwright for UI features
+    if testing_mode == "smart":
+        if feature_category:
+            category_lower = feature_category.lower()
+            # Exclude for API/backend features
+            api_keywords = ["api", "backend", "database", "db", "server", "endpoint", "service"]
+            if any(kw in category_lower for kw in api_keywords):
+                return False
+        # Default: use Playwright (for UI features or unknown categories)
+        return True
+
+    # "full" mode (default) always uses Playwright
+    return True
+
+
 def create_client(
     project_dir: Path,
     model: str,
     yolo_mode: bool = False,
+    agent_id: str | None = None,
     agent_type: str = "coding",
+    testing_mode: str = "full",
+    feature_category: str | None = None,
 ):
     """
     Create a Claude Agent SDK client with multi-layered security.
@@ -217,9 +334,15 @@ def create_client(
     Args:
         project_dir: Directory for the project
         model: Claude model to use
-        yolo_mode: If True, skip browser testing for rapid prototyping
-        agent_type: One of "coding", "testing", or "initializer". Controls which
-                    MCP tools are exposed and the max_turns limit.
+        yolo_mode: If True, skip Playwright MCP server for rapid prototyping
+        agent_id: Optional unique identifier for browser isolation in parallel mode.
+                  When provided, each agent gets its own browser profile.
+        agent_type: One of "coding", "testing", "initializer", or "research". Controls which
+                    MCP tools are exposed and the max_turns limit. Research agents use
+                    the research MCP server instead of feature/playwright servers.
+        testing_mode: Testing mode - "full" (always Playwright), "smart" (UI only),
+                      "minimal" (no Playwright), "off" (no testing)
+        feature_category: Category of the feature being worked on (for smart mode)
 
     Returns:
         Configured ClaudeSDKClient (from claude_agent_sdk)
@@ -233,6 +356,9 @@ def create_client(
     Note: Authentication is handled by start.bat/start.sh before this runs.
     The Claude SDK auto-detects credentials from the Claude CLI configuration
     """
+    # Determine if Playwright should be used (for smart testing mode)
+    use_playwright = should_use_playwright(testing_mode, feature_category, yolo_mode)
+
     # Select the feature MCP tools appropriate for this agent type
     feature_tools_map = {
         "coding": CODING_AGENT_TOOLS,
@@ -244,36 +370,54 @@ def create_client(
     # Select max_turns based on agent type:
     #   - coding/initializer: 300 turns (complex multi-step implementation)
     #   - testing: 100 turns (focused verification of a single feature)
+    #   - research: 300 turns (comprehensive codebase analysis)
     max_turns_map = {
         "coding": 300,
         "testing": 100,
         "initializer": 300,
+        "research": 300,
     }
     max_turns = max_turns_map.get(agent_type, 300)
 
-    # Build allowed tools list based on agent type.
-    allowed_tools = [*BUILTIN_TOOLS, *feature_tools]
+    # Build allowed tools list based on agent type and mode
+    if agent_type == "research":
+        # Research agent uses research MCP tools for codebase analysis
+        allowed_tools = [*BUILTIN_TOOLS, *RESEARCH_MCP_TOOLS]
+    else:
+        # Coding/testing/initializer agents use feature MCP tools
+        allowed_tools = [*BUILTIN_TOOLS, *feature_tools]
+        if use_playwright:
+            allowed_tools.extend(PLAYWRIGHT_TOOLS)
 
-    # Build permissions list.
-    # We permit ALL feature MCP tools at the security layer (so the MCP server
-    # can respond if called), but the LLM only *sees* the agent-type-specific
-    # subset via allowed_tools above.
-    permissions_list = [
-        # Allow all file operations within the project directory
-        "Read(./**)",
-        "Write(./**)",
-        "Edit(./**)",
-        "Glob(./**)",
-        "Grep(./**)",
-        # Bash permission granted here, but actual commands are validated
-        # by the bash_security_hook (see security.py for allowed commands)
-        "Bash(*)",
-        # Allow web tools for looking up framework/library documentation
-        "WebFetch(*)",
-        "WebSearch(*)",
-        # Allow Feature MCP tools for feature management
-        *ALL_FEATURE_MCP_TOOLS,
-    ]
+    # Build permissions list based on agent type
+    if agent_type == "research":
+        # Research agent: file operations + research MCP tools (no feature/playwright)
+        permissions_list = [
+            "Read(./**)",
+            "Write(./**)",
+            "Edit(./**)",
+            "Glob(./**)",
+            "Grep(./**)",
+            "Bash(*)",
+            "WebFetch(*)",
+            "WebSearch(*)",
+            *RESEARCH_MCP_TOOLS,
+        ]
+    else:
+        # Coding/testing/initializer: file operations + feature MCP tools + optionally Playwright
+        permissions_list = [
+            "Read(./**)",
+            "Write(./**)",
+            "Edit(./**)",
+            "Glob(./**)",
+            "Grep(./**)",
+            "Bash(*)",
+            "WebFetch(*)",
+            "WebSearch(*)",
+            *ALL_FEATURE_MCP_TOOLS,
+        ]
+        if use_playwright:
+            permissions_list.extend(PLAYWRIGHT_TOOLS)
 
     # Add extra read paths from environment variable (read-only access)
     # Paths are validated, canonicalized, and checked against sensitive blocklist
@@ -311,10 +455,15 @@ def create_client(
     if extra_read_paths:
         print(f"   - Extra read paths (validated): {', '.join(str(p) for p in extra_read_paths)}")
     print("   - Bash commands restricted to allowlist (see security.py)")
-    if yolo_mode:
-        print("   - MCP servers: features (database) - YOLO MODE (no browser testing)")
+    if agent_type == "research":
+        print("   - MCP servers: research (codebase analysis)")
+    elif not use_playwright:
+        reason = "YOLO MODE" if yolo_mode else f"testing_mode={testing_mode}"
+        if testing_mode == "smart" and feature_category:
+            reason += f", category={feature_category}"
+        print(f"   - MCP servers: features (database) - NO Playwright ({reason})")
     else:
-        print("   - MCP servers: features (database)")
+        print("   - MCP servers: playwright (browser), features (database)")
     print("   - Project settings enabled (skills, commands, CLAUDE.md)")
     print()
 
@@ -325,19 +474,62 @@ def create_client(
     else:
         print("   - Warning: System 'claude' CLI not found, using bundled CLI")
 
-    # Build MCP servers config - features is always included, playwright only in standard mode
-    mcp_servers = {
-        "features": {
-            "command": sys.executable,  # Use the same Python that's running this script
-            "args": ["-m", "mcp_server.feature_mcp"],
-            "env": {
-                # Only specify variables the MCP server needs
-                # (subprocess inherits parent environment automatically)
-                "PROJECT_DIR": str(project_dir.resolve()),
-                "PYTHONPATH": str(Path(__file__).parent.resolve()),
+    # Build MCP servers config based on agent type
+    if agent_type == "research":
+        # Research agent uses research MCP server for codebase analysis
+        mcp_servers = {
+            "research": {
+                "command": sys.executable,  # Use the same Python that's running this script
+                "args": ["-m", "mcp_server.research_mcp"],
+                "env": {
+                    # Only specify variables the MCP server needs
+                    # (subprocess inherits parent environment automatically)
+                    "PROJECT_DIR": str(project_dir.resolve()),
+                    "PYTHONPATH": str(Path(__file__).parent.resolve()),
+                },
             },
-        },
-    }
+        }
+    else:
+        # Coding agent uses feature MCP server, optionally with Playwright
+        mcp_servers = {
+            "features": {
+                "command": sys.executable,  # Use the same Python that's running this script
+                "args": ["-m", "mcp_server.feature_mcp"],
+                "env": {
+                    # Only specify variables the MCP server needs
+                    # (subprocess inherits parent environment automatically)
+                    "PROJECT_DIR": str(project_dir.resolve()),
+                    "PYTHONPATH": str(Path(__file__).parent.resolve()),
+                },
+            },
+        }
+    if agent_type != "research" and use_playwright:
+        # Include Playwright MCP server for browser automation
+        # Browser and headless mode configurable via environment variables
+        browser = get_playwright_browser()
+        playwright_args = [
+            "@playwright/mcp@latest",
+            "--viewport-size", "1280x720",
+            "--browser", browser,
+        ]
+        if get_playwright_headless():
+            playwright_args.append("--headless")
+        print(f"   - Browser: {browser} (headless={get_playwright_headless()})")
+
+        # Browser isolation for parallel execution
+        # Each agent gets its own isolated browser context to prevent tab conflicts
+        if agent_id:
+            # Use --isolated for ephemeral browser context
+            # This creates a fresh, isolated context without persistent state
+            # Note: --isolated and --user-data-dir are mutually exclusive
+            playwright_args.append("--isolated")
+            print(f"   - Browser isolation enabled for agent: {agent_id}")
+
+        mcp_servers["playwright"] = {
+            "command": "npx",
+            "args": playwright_args,
+        }
+
     # Build environment overrides for API endpoint configuration
     # Uses get_effective_sdk_env() which reads provider settings from the database,
     # ensuring UI-configured alternative providers (GLM, Ollama, Kimi, Custom) propagate
@@ -350,7 +542,6 @@ def create_client(
     is_vertex = sdk_env.get("CLAUDE_CODE_USE_VERTEX") == "1"
     is_alternative_api = bool(base_url) or is_vertex
     is_ollama = "localhost:11434" in base_url or "127.0.0.1:11434" in base_url
-    is_azure = "services.ai.azure.com" in base_url
     model = convert_model_for_vertex(model)
     if sdk_env:
         print(f"   - API overrides: {', '.join(sdk_env.keys())}")
@@ -360,10 +551,8 @@ def create_client(
             print(f"   - Vertex AI Mode: Using GCP project '{project_id}' with model '{model}' in region '{region}'")
         elif is_ollama:
             print("   - Ollama Mode: Using local models")
-        elif is_azure:
-            print(f"   - Azure Mode: Using {base_url}")
         elif "ANTHROPIC_BASE_URL" in sdk_env:
-            print(f"   - Alternative API: Using {sdk_env['ANTHROPIC_BASE_URL']}")
+            print(f"   - GLM Mode: Using {sdk_env['ANTHROPIC_BASE_URL']}")
 
     # Create a wrapper for bash_security_hook that passes project_dir via context
     async def bash_hook_with_context(input_data, tool_use_id=None, context=None):

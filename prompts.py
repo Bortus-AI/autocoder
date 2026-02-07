@@ -16,9 +16,6 @@ from pathlib import Path
 # Base templates location (generic templates)
 TEMPLATES_DIR = Path(__file__).parent / ".claude" / "templates"
 
-# Migration version — bump when adding new migration steps
-CURRENT_MIGRATION_VERSION = 1
-
 
 def get_project_prompts_dir(project_dir: Path) -> Path:
     """Get the prompts directory for a specific project."""
@@ -102,9 +99,9 @@ def _strip_browser_testing_sections(prompt: str) -> str:
         flags=re.DOTALL,
     )
 
-    # Replace the marking rule with YOLO-appropriate wording
+    # Replace the screenshots-only marking rule with YOLO-appropriate wording
     prompt = prompt.replace(
-        "**ONLY MARK A FEATURE AS PASSING AFTER VERIFICATION WITH BROWSER AUTOMATION.**",
+        "**ONLY MARK A FEATURE AS PASSING AFTER VERIFICATION WITH SCREENSHOTS.**",
         "**YOLO mode: Mark a feature as passing after lint/type-check succeeds and server starts cleanly.**",
     )
 
@@ -129,6 +126,11 @@ def _strip_browser_testing_sections(prompt: str) -> str:
               "Project-specific prompt may need manual YOLO adaptation.")
 
     return prompt
+
+
+def get_research_prompt(project_dir: Path | None = None) -> str:
+    """Load the research agent prompt (project-specific if available)."""
+    return load_prompt("research_prompt", project_dir)
 
 
 def get_coding_prompt(project_dir: Path | None = None, yolo_mode: bool = False) -> str:
@@ -354,69 +356,8 @@ def scaffold_project_prompts(project_dir: Path) -> Path:
         except (OSError, PermissionError) as e:
             print(f"  Warning: Could not copy allowed_commands.yaml: {e}")
 
-    # Copy Playwright CLI skill for browser automation
-    skills_src = Path(__file__).parent / ".claude" / "skills" / "playwright-cli"
-    skills_dest = project_dir / ".claude" / "skills" / "playwright-cli"
-    if skills_src.exists() and not skills_dest.exists():
-        try:
-            shutil.copytree(skills_src, skills_dest)
-            copied_files.append(".claude/skills/playwright-cli/")
-        except (OSError, PermissionError) as e:
-            print(f"  Warning: Could not copy playwright-cli skill: {e}")
-
-    # Ensure .playwright-cli/ and .playwright/ are in project .gitignore
-    project_gitignore = project_dir / ".gitignore"
-    entries_to_add = [".playwright-cli/", ".playwright/"]
-    existing_lines: list[str] = []
-    if project_gitignore.exists():
-        try:
-            existing_lines = project_gitignore.read_text(encoding="utf-8").splitlines()
-        except (OSError, PermissionError):
-            pass
-    missing_entries = [e for e in entries_to_add if e not in existing_lines]
-    if missing_entries:
-        try:
-            with open(project_gitignore, "a", encoding="utf-8") as f:
-                # Add newline before entries if file doesn't end with one
-                if existing_lines and existing_lines[-1].strip():
-                    f.write("\n")
-                for entry in missing_entries:
-                    f.write(f"{entry}\n")
-        except (OSError, PermissionError) as e:
-            print(f"  Warning: Could not update .gitignore: {e}")
-
-    # Scaffold .playwright/cli.config.json for browser settings
-    playwright_config_dir = project_dir / ".playwright"
-    playwright_config_file = playwright_config_dir / "cli.config.json"
-    if not playwright_config_file.exists():
-        try:
-            playwright_config_dir.mkdir(parents=True, exist_ok=True)
-            import json
-            config = {
-                "browser": {
-                    "browserName": "chromium",
-                    "launchOptions": {
-                        "channel": "chrome",
-                        "headless": True,
-                    },
-                    "contextOptions": {
-                        "viewport": {"width": 1280, "height": 720},
-                    },
-                    "isolated": True,
-                },
-            }
-            with open(playwright_config_file, "w", encoding="utf-8") as f:
-                json.dump(config, f, indent=2)
-                f.write("\n")
-            copied_files.append(".playwright/cli.config.json")
-        except (OSError, PermissionError) as e:
-            print(f"  Warning: Could not create playwright config: {e}")
-
     if copied_files:
         print(f"  Created project files: {', '.join(copied_files)}")
-
-    # Stamp new projects at the current migration version so they never trigger migration
-    _set_migration_version(project_dir, CURRENT_MIGRATION_VERSION)
 
     return project_prompts
 
@@ -458,37 +399,46 @@ def has_project_prompts(project_dir: Path) -> bool:
         return False
 
 
-def copy_spec_to_project(project_dir: Path) -> None:
+def copy_spec_to_project(project_dir: Path, force: bool = False) -> None:
     """
     Copy the app spec file into the project root directory for the agent to read.
 
     This maintains backwards compatibility - the agent expects app_spec.txt
     in the project root directory.
 
-    The spec is sourced from: {project_dir}/prompts/app_spec.txt
+    The spec is sourced from: {project_dir}/.autoforge/prompts/app_spec.txt
 
     Args:
         project_dir: The project directory
+        force: If True, overwrite existing root spec with the one from prompts dir.
+               This is useful after research-to-spec conversion when a new spec
+               was created but an old one exists in the root.
     """
     spec_dest = project_dir / "app_spec.txt"
-
-    # Don't overwrite if already exists
-    if spec_dest.exists():
-        return
 
     # Copy from project prompts directory
     project_prompts = get_project_prompts_dir(project_dir)
     project_spec = project_prompts / "app_spec.txt"
-    if project_spec.exists():
-        try:
-            shutil.copy(project_spec, spec_dest)
-            print("Copied app_spec.txt to project directory")
-            return
-        except (OSError, PermissionError) as e:
-            print(f"Warning: Could not copy app_spec.txt: {e}")
-            return
 
-    print("Warning: No app_spec.txt found to copy to project directory")
+    if not project_spec.exists():
+        print("Warning: No app_spec.txt found in prompts directory to copy")
+        return
+
+    # Check if we should copy
+    if spec_dest.exists() and not force:
+        # Check if prompts version is newer
+        if project_spec.stat().st_mtime > spec_dest.stat().st_mtime:
+            print("Note: Newer app_spec.txt exists in prompts dir, use force=True to overwrite")
+        return
+
+    try:
+        shutil.copy(project_spec, spec_dest)
+        if force:
+            print("Copied updated app_spec.txt to project directory (overwriting old)")
+        else:
+            print("Copied app_spec.txt to project directory")
+    except (OSError, PermissionError) as e:
+        print(f"Warning: Could not copy app_spec.txt: {e}")
 
 
 # ---------------------------------------------------------------------------
