@@ -23,6 +23,7 @@ import atexit
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -137,6 +138,7 @@ POLL_INTERVAL = 5  # seconds between checking for ready features
 MAX_FEATURE_RETRIES = 3  # Maximum times to retry a failed feature
 INITIALIZER_TIMEOUT = 1800  # 30 minutes timeout for initializer
 AGENT_INACTIVITY_TIMEOUT = 1200  # 20 minutes - kill agents with no output activity
+AGENT_STAGGER_DELAY = 5  # seconds between spawning agents to avoid API rate limit bursts
 
 
 class ParallelOrchestrator:
@@ -220,6 +222,14 @@ class ParallelOrchestrator:
         # Shutdown flag for async-safe signal handling
         # Signal handlers only set this flag; cleanup happens in the main loop
         self._shutdown_requested = False
+
+        # Git worktree isolation for parallel agents
+        # When available, each agent gets its own worktree to prevent file conflicts
+        self._use_worktrees: bool = False  # Set in run_loop() after preflight check
+        # Coding agent worktrees: primary_feature_id -> (worktree_path, branch_name)
+        self._coding_worktrees: dict[int, tuple[Path, str]] = {}
+        # Testing agent worktrees: process_pid -> (worktree_path, branch_name)
+        self._testing_worktrees: dict[int, tuple[Path, str]] = {}
 
         # Session tracking for logging/debugging
         self.session_start_time: datetime | None = None
@@ -695,6 +705,10 @@ class ParallelOrchestrator:
                 debug_log.log("TESTING", f"Spawning testing agent ({spawn_index}/{desired})",
                     passing_count=passing_count)
 
+            # Stagger testing agent launches to avoid API rate limit bursts
+            if spawn_index > 1:
+                time.sleep(AGENT_STAGGER_DELAY)
+
             # Spawn outside lock (I/O bound operation)
             logger.debug("Spawning testing agent (%d/%d)", spawn_index, desired)
             success, msg = self._spawn_testing_agent()
@@ -823,17 +837,177 @@ class ParallelOrchestrator:
 
         return True, f"Started batch [{', '.join(str(fid) for fid in feature_ids)}]"
 
+    # =========================================================================
+    # Git Worktree Isolation
+    # =========================================================================
+
+    def _is_git_repo(self) -> bool:
+        """Check if the project directory is a git repository."""
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "--git-dir"],
+                cwd=str(self.project_dir),
+                capture_output=True, text=True, timeout=10,
+            )
+            return result.returncode == 0
+        except Exception:
+            return False
+
+    def _create_worktree(self, identifier: str) -> tuple[Path, str] | None:
+        """Create a git worktree for an agent.
+
+        Each worktree is a full copy of the repo on its own branch. The shared
+        features.db is symlinked so all agents coordinate via atomic SQL.
+
+        Args:
+            identifier: Unique identifier (e.g., "feature-5", "testing-1708123456")
+
+        Returns:
+            Tuple of (worktree_path, branch_name) on success, None on failure.
+        """
+        if not self._use_worktrees:
+            return None
+
+        worktree_dir = self.project_dir / ".autoforge" / "worktrees" / f"agent-{identifier}"
+        branch_name = f"autoforge/agent-{identifier}"
+
+        try:
+            # Clean up stale worktree if path exists from a previous run
+            if worktree_dir.exists():
+                subprocess.run(
+                    ["git", "worktree", "remove", str(worktree_dir), "--force"],
+                    cwd=str(self.project_dir),
+                    capture_output=True, text=True, timeout=30,
+                )
+                subprocess.run(
+                    ["git", "branch", "-D", branch_name],
+                    cwd=str(self.project_dir),
+                    capture_output=True, text=True, timeout=10,
+                )
+
+            # Create the worktree on a new branch from HEAD
+            result = subprocess.run(
+                ["git", "worktree", "add", str(worktree_dir), "-b", branch_name, "--no-track"],
+                cwd=str(self.project_dir),
+                capture_output=True, text=True, timeout=60,
+            )
+            if result.returncode != 0:
+                debug_log.log("WORKTREE", f"Failed to create worktree for {identifier}",
+                    stderr=result.stderr.strip())
+                return None
+
+            # Set up shared database via symlinks
+            # The features.db must be shared so all agents coordinate via atomic SQL
+            autoforge_dir = worktree_dir / ".autoforge"
+            autoforge_dir.mkdir(parents=True, exist_ok=True)
+
+            original_db = self.project_dir / ".autoforge" / "features.db"
+            if original_db.exists():
+                for db_file in ["features.db", "features.db-wal", "features.db-shm"]:
+                    src = self.project_dir / ".autoforge" / db_file
+                    dst = worktree_dir / ".autoforge" / db_file
+                    # Remove any file git checkout may have placed here
+                    if dst.exists() or dst.is_symlink():
+                        dst.unlink()
+                    if src.exists():
+                        dst.symlink_to(src.resolve())
+
+            # Copy prompts directory (agents need their own copy)
+            src_prompts = self.project_dir / ".autoforge" / "prompts"
+            dst_prompts = worktree_dir / ".autoforge" / "prompts"
+            if src_prompts.exists() and not dst_prompts.exists():
+                shutil.copytree(str(src_prompts), str(dst_prompts))
+
+            # Copy allowed_commands.yaml if present
+            src_cfg = self.project_dir / ".autoforge" / "allowed_commands.yaml"
+            dst_cfg = worktree_dir / ".autoforge" / "allowed_commands.yaml"
+            if src_cfg.exists() and not dst_cfg.exists():
+                shutil.copy2(str(src_cfg), str(dst_cfg))
+
+            debug_log.log("WORKTREE", f"Created worktree for {identifier}",
+                path=str(worktree_dir), branch=branch_name)
+            return (worktree_dir, branch_name)
+
+        except Exception as e:
+            debug_log.log("WORKTREE", f"Error creating worktree for {identifier}", error=str(e))
+            return None
+
+    def _remove_worktree(self, worktree_path: Path, branch_name: str) -> None:
+        """Remove a git worktree and its branch. Best-effort cleanup."""
+        try:
+            result = subprocess.run(
+                ["git", "worktree", "remove", str(worktree_path), "--force"],
+                cwd=str(self.project_dir),
+                capture_output=True, text=True, timeout=30,
+            )
+            if result.returncode != 0:
+                debug_log.log("WORKTREE", "git worktree remove failed, trying rmtree",
+                    stderr=result.stderr.strip())
+                if worktree_path.exists():
+                    shutil.rmtree(str(worktree_path), ignore_errors=True)
+
+            # Delete the branch
+            subprocess.run(
+                ["git", "branch", "-D", branch_name],
+                cwd=str(self.project_dir),
+                capture_output=True, text=True, timeout=10,
+            )
+            debug_log.log("WORKTREE", "Removed worktree and branch",
+                path=str(worktree_path), branch=branch_name)
+        except Exception as e:
+            debug_log.log("WORKTREE", "Error removing worktree", path=str(worktree_path), error=str(e))
+
+    def _merge_worktree_branch(self, branch_name: str) -> bool:
+        """Merge a worktree branch back into the current branch.
+
+        Returns True on success, False on merge conflict.
+        """
+        try:
+            result = subprocess.run(
+                ["git", "merge", "--no-edit", branch_name],
+                cwd=str(self.project_dir),
+                capture_output=True, text=True, timeout=120,
+            )
+            if result.returncode == 0:
+                debug_log.log("WORKTREE", f"Successfully merged {branch_name}")
+                return True
+            else:
+                debug_log.log("WORKTREE", f"Merge conflict for {branch_name}",
+                    stderr=result.stderr.strip())
+                # Abort the failed merge to restore clean state
+                subprocess.run(
+                    ["git", "merge", "--abort"],
+                    cwd=str(self.project_dir),
+                    capture_output=True, text=True, timeout=10,
+                )
+                print(f"WARNING: Merge conflict for branch {branch_name}. "
+                      f"Worktree preserved for manual resolution.", flush=True)
+                return False
+        except Exception as e:
+            debug_log.log("WORKTREE", f"Error merging {branch_name}", error=str(e))
+            return False
+
     def _spawn_coding_agent(self, feature_id: int) -> tuple[bool, str]:
         """Spawn a coding agent subprocess for a specific feature."""
         # Create abort event
         abort_event = threading.Event()
+
+        # Create worktree for isolation (if available)
+        agent_project_dir = self.project_dir
+        worktree_info: tuple[Path, str] | None = None
+        if self._use_worktrees:
+            worktree_info = self._create_worktree(f"feature-{feature_id}")
+            if worktree_info:
+                agent_project_dir = worktree_info[0]
+            else:
+                debug_log.log("WORKTREE", f"Worktree creation failed for feature {feature_id}, using shared dir")
 
         # Start subprocess for this feature
         cmd = [
             sys.executable,
             "-u",  # Force unbuffered stdout/stderr
             str(AUTOFORGE_ROOT / "autonomous_agent_demo.py"),
-            "--project-dir", str(self.project_dir),
+            "--project-dir", str(agent_project_dir),
             "--max-iterations", "1",
             "--agent-type", "coding",
             "--feature-id", str(feature_id),
@@ -855,7 +1029,7 @@ class ParallelOrchestrator:
                 "text": True,
                 "encoding": "utf-8",
                 "errors": "replace",
-                "cwd": str(self.project_dir),  # Run from project dir so CLI creates .claude/ in project
+                "cwd": str(agent_project_dir),
                 "env": {**os.environ, "PYTHONUNBUFFERED": "1"},
             }
             if sys.platform == "win32":
@@ -863,6 +1037,9 @@ class ParallelOrchestrator:
 
             proc = subprocess.Popen(cmd, **popen_kwargs)
         except Exception as e:
+            # Clean up worktree on spawn failure
+            if worktree_info:
+                self._remove_worktree(*worktree_info)
             # Reset in_progress on failure
             session = self.get_session()
             try:
@@ -879,6 +1056,9 @@ class ParallelOrchestrator:
             self.abort_events[feature_id] = abort_event
             # Initialize activity timestamp for stuck detection
             self._last_activity[feature_id] = time.time()
+            # Track worktree for merge/cleanup on completion
+            if worktree_info:
+                self._coding_worktrees[feature_id] = worktree_info
 
         # Start output reader thread
         threading.Thread(
@@ -898,11 +1078,21 @@ class ParallelOrchestrator:
         primary_id = feature_ids[0]
         abort_event = threading.Event()
 
+        # Create worktree for isolation (if available)
+        agent_project_dir = self.project_dir
+        worktree_info: tuple[Path, str] | None = None
+        if self._use_worktrees:
+            worktree_info = self._create_worktree(f"feature-{primary_id}")
+            if worktree_info:
+                agent_project_dir = worktree_info[0]
+            else:
+                debug_log.log("WORKTREE", f"Worktree creation failed for batch {primary_id}, using shared dir")
+
         cmd = [
             sys.executable,
             "-u",
             str(AUTOFORGE_ROOT / "autonomous_agent_demo.py"),
-            "--project-dir", str(self.project_dir),
+            "--project-dir", str(agent_project_dir),
             "--max-iterations", "1",
             "--agent-type", "coding",
             "--feature-ids", ",".join(str(fid) for fid in feature_ids),
@@ -920,7 +1110,7 @@ class ParallelOrchestrator:
                 "text": True,
                 "encoding": "utf-8",
                 "errors": "replace",
-                "cwd": str(self.project_dir),  # Run from project dir so CLI creates .claude/ in project
+                "cwd": str(agent_project_dir),
                 "env": {**os.environ, "PYTHONUNBUFFERED": "1"},
             }
             if sys.platform == "win32":
@@ -928,6 +1118,9 @@ class ParallelOrchestrator:
 
             proc = subprocess.Popen(cmd, **popen_kwargs)
         except Exception as e:
+            # Clean up worktree on spawn failure
+            if worktree_info:
+                self._remove_worktree(*worktree_info)
             # Reset in_progress on failure
             session = self.get_session()
             try:
@@ -946,6 +1139,9 @@ class ParallelOrchestrator:
             self._batch_features[primary_id] = list(feature_ids)
             for fid in feature_ids:
                 self._feature_to_primary[fid] = primary_id
+            # Track worktree for merge/cleanup on completion
+            if worktree_info:
+                self._coding_worktrees[primary_id] = worktree_info
 
         # Start output reader thread
         threading.Thread(
@@ -994,18 +1190,29 @@ class ParallelOrchestrator:
         batch_str = ",".join(str(fid) for fid in batch)
         debug_log.log("TESTING", f"Selected batch for testing: [{batch_str}]")
 
+        # Create worktree for isolation (if available) — outside lock since it's I/O
+        agent_project_dir = self.project_dir
+        worktree_info: tuple[Path, str] | None = None
+        if self._use_worktrees:
+            wt_id = f"testing-{int(time.time() * 1000)}"
+            worktree_info = self._create_worktree(wt_id)
+            if worktree_info:
+                agent_project_dir = worktree_info[0]
+
         # Spawn the testing agent
         with self._lock:
             # Re-check limits in case another thread spawned while we were selecting
             current_testing_count = len(self.running_testing_agents)
             if current_testing_count >= self.max_concurrency:
+                if worktree_info:
+                    self._remove_worktree(*worktree_info)
                 return False, f"At max testing agents ({current_testing_count})"
 
             cmd = [
                 sys.executable,
                 "-u",
                 str(AUTOFORGE_ROOT / "autonomous_agent_demo.py"),
-                "--project-dir", str(self.project_dir),
+                "--project-dir", str(agent_project_dir),
                 "--max-iterations", "1",
                 "--agent-type", "testing",
                 "--testing-feature-ids", batch_str,
@@ -1024,7 +1231,7 @@ class ParallelOrchestrator:
                     "text": True,
                     "encoding": "utf-8",
                     "errors": "replace",
-                    "cwd": str(self.project_dir),  # Run from project dir so CLI creates .claude/ in project
+                    "cwd": str(agent_project_dir),
                     "env": {**os.environ, "PYTHONUNBUFFERED": "1"},
                 }
                 if sys.platform == "win32":
@@ -1033,6 +1240,8 @@ class ParallelOrchestrator:
                 proc = subprocess.Popen(cmd, **popen_kwargs)
             except Exception as e:
                 debug_log.log("TESTING", f"FAILED to spawn testing agent: {e}")
+                if worktree_info:
+                    self._remove_worktree(*worktree_info)
                 return False, f"Failed to start testing agent: {e}"
 
             # Register process by PID (not feature_id) to avoid overwrites
@@ -1041,6 +1250,9 @@ class ParallelOrchestrator:
             testing_count = len(self.running_testing_agents)
             # Initialize activity timestamp for stuck detection (negative to distinguish from coding)
             self._last_activity[-primary_feature_id] = time.time()
+            # Track worktree for cleanup on completion
+            if worktree_info:
+                self._testing_worktrees[proc.pid] = worktree_info
 
         # Start output reader thread with primary feature ID for log attribution
         threading.Thread(
@@ -1298,11 +1510,18 @@ class ParallelOrchestrator:
         - Remove from running dict (no claim to release - concurrent testing is allowed).
         """
         if agent_type == "testing":
+            testing_wt = None
             with self._lock:
                 # Remove by PID
                 self.running_testing_agents.pop(proc.pid, None)
                 # Clean up activity tracking (negative key for testing agents)
                 self._last_activity.pop(-feature_id, None)
+                # Grab worktree info for cleanup
+                testing_wt = self._testing_worktrees.pop(proc.pid, None)
+
+            # Clean up testing worktree (no merge needed — tests don't produce code)
+            if testing_wt:
+                self._remove_worktree(*testing_wt)
 
             status = "completed" if return_code == 0 else "failed"
             print(f"Feature #{feature_id} testing {status}", flush=True)
@@ -1319,6 +1538,7 @@ class ParallelOrchestrator:
 
         # Coding agent completion - handle both single and batch features
         batch_ids = None
+        coding_wt = None
         with self._lock:
             batch_ids = self._batch_features.pop(feature_id, None)
             if batch_ids:
@@ -1329,6 +1549,8 @@ class ParallelOrchestrator:
             self.abort_events.pop(feature_id, None)
             # Clean up activity tracking
             self._last_activity.pop(feature_id, None)
+            # Grab worktree info for merge/cleanup
+            coding_wt = self._coding_worktrees.pop(feature_id, None)
 
         all_feature_ids = batch_ids or [feature_id]
 
@@ -1366,6 +1588,22 @@ class ParallelOrchestrator:
                         debug_log.log("COMPLETE", f"Feature #{fid} exceeded max retries",
                             failure_count=failure_count)
 
+        # Handle worktree merge/cleanup for coding agents
+        if coding_wt:
+            wt_path, wt_branch = coding_wt
+            if return_code == 0:
+                # Success: merge worktree branch back to main, then remove
+                merged = self._merge_worktree_branch(wt_branch)
+                if merged:
+                    self._remove_worktree(wt_path, wt_branch)
+                else:
+                    # Merge conflict: keep worktree for manual resolution
+                    debug_log.log("WORKTREE", "Preserving worktree due to merge conflict",
+                        path=str(wt_path), branch=wt_branch)
+            else:
+                # Failure: discard worktree (failed work)
+                self._remove_worktree(wt_path, wt_branch)
+
         status = "completed" if return_code == 0 else "failed"
         if self.on_status is not None:
             for fid in all_feature_ids:
@@ -1391,6 +1629,8 @@ class ParallelOrchestrator:
 
             abort = self.abort_events.get(primary_id)
             proc = self.running_coding_agents.get(primary_id)
+            # Grab worktree info for cleanup after killing
+            coding_wt = self._coding_worktrees.pop(primary_id, None)
 
         if abort:
             abort.set()
@@ -1400,13 +1640,17 @@ class ParallelOrchestrator:
                 status=result.status, children_found=result.children_found,
                 children_terminated=result.children_terminated, children_killed=result.children_killed)
 
+        # Clean up worktree (discard work since agent was force-stopped)
+        if coding_wt:
+            self._remove_worktree(*coding_wt)
+
         return True, f"Stopped feature {feature_id}"
 
     def stop_all(self) -> None:
         """Stop all running agents (coding and testing)."""
         self.is_running = False
 
-        # Stop coding agents
+        # Stop coding agents (stop_feature handles worktree cleanup)
         with self._lock:
             feature_ids = list(self.running_coding_agents.keys())
 
@@ -1416,12 +1660,19 @@ class ParallelOrchestrator:
         # Stop testing agents (no claim to release - concurrent testing is allowed)
         with self._lock:
             testing_items = list(self.running_testing_agents.items())
+            # Grab all testing worktrees for cleanup
+            testing_wts = dict(self._testing_worktrees)
+            self._testing_worktrees.clear()
 
         for pid, (feature_id, proc) in testing_items:
             result = kill_process_tree(proc, timeout=5.0)
             debug_log.log("STOP", f"Killed testing agent for feature #{feature_id} (PID {pid})",
                 status=result.status, children_found=result.children_found,
                 children_terminated=result.children_terminated, children_killed=result.children_killed)
+            # Clean up testing worktree
+            wt = testing_wts.get(pid)
+            if wt:
+                self._remove_worktree(*wt)
 
         # Clear dict so get_status() doesn't report stale agents while
         # _on_agent_complete callbacks are still in flight.
@@ -1462,6 +1713,23 @@ class ParallelOrchestrator:
         print(f"YOLO mode: {self.yolo_mode}", flush=True)
         print(f"Regression agents: {self.testing_agent_ratio} (maintained independently)", flush=True)
         print(f"Batch size: {self.batch_size} features per agent", flush=True)
+        print(f"Stagger delay: {AGENT_STAGGER_DELAY}s between agent launches", flush=True)
+
+        # Pre-flight: check if git worktree isolation is available
+        if self._is_git_repo():
+            self._use_worktrees = True
+            # Clean up stale worktrees from previous runs
+            subprocess.run(
+                ["git", "worktree", "prune"],
+                cwd=str(self.project_dir),
+                capture_output=True, timeout=10,
+            )
+            print("Git worktree isolation: ENABLED", flush=True)
+            debug_log.log("STARTUP", "Git worktree isolation enabled")
+        else:
+            print("Git worktree isolation: DISABLED (not a git repository)", flush=True)
+            debug_log.log("STARTUP", "Git worktree isolation disabled - not a git repo")
+
         print("=" * 70, flush=True)
         print(flush=True)
 
@@ -1599,9 +1867,12 @@ class ParallelOrchestrator:
                 resumable = self.get_resumable_features(feature_dicts, scheduling_scores)
                 if resumable:
                     slots = self.max_concurrency - current
-                    for feature in resumable[:slots]:
+                    for i, feature in enumerate(resumable[:slots]):
                         print(f"Resuming feature #{feature['id']}: {feature['name']}", flush=True)
                         self.start_feature(feature["id"], resume=True)
+                        # Stagger agent launches to avoid API rate limit bursts
+                        if i < len(resumable[:slots]) - 1:
+                            await asyncio.sleep(AGENT_STAGGER_DELAY)
                     await asyncio.sleep(0.5)  # Brief delay for subprocess to claim feature before re-querying
                     continue
 
@@ -1646,7 +1917,7 @@ class ParallelOrchestrator:
                     batch_count=len(batches),
                     batches=[[f['id'] for f in b] for b in batches[:slots]])
 
-                for batch in batches[:slots]:
+                for i, batch in enumerate(batches[:slots]):
                     batch_ids = [f["id"] for f in batch]
                     batch_names = [f"{f['id']}:{f['name']}" for f in batch]
                     logger.debug("Starting batch: %s", batch_ids)
@@ -1664,6 +1935,9 @@ class ParallelOrchestrator:
                         debug_log.log("SPAWN", f"Successfully started batch {batch_ids}",
                             batch_names=batch_names,
                             running_coding_agents=running_count)
+                        # Stagger agent launches to avoid API rate limit bursts
+                        if i < len(batches[:slots]) - 1:
+                            await asyncio.sleep(AGENT_STAGGER_DELAY)
 
                 await asyncio.sleep(0.5)
 
@@ -1699,12 +1973,35 @@ class ParallelOrchestrator:
             }
 
     def cleanup(self) -> None:
-        """Clean up database resources. Safe to call multiple times.
+        """Clean up database resources and worktrees. Safe to call multiple times.
 
         Forces WAL checkpoint to flush pending writes to main database file,
         then disposes engine to close all connections. Prevents stale cache
-        issues when the orchestrator restarts.
+        issues when the orchestrator restarts. Also prunes any stale git worktrees.
         """
+        # Clean up any remaining worktrees
+        with self._lock:
+            remaining_coding = dict(self._coding_worktrees)
+            self._coding_worktrees.clear()
+            remaining_testing = dict(self._testing_worktrees)
+            self._testing_worktrees.clear()
+
+        for wt_path, wt_branch in remaining_coding.values():
+            self._remove_worktree(wt_path, wt_branch)
+        for wt_path, wt_branch in remaining_testing.values():
+            self._remove_worktree(wt_path, wt_branch)
+
+        # Prune stale git worktree entries
+        if self._use_worktrees:
+            try:
+                subprocess.run(
+                    ["git", "worktree", "prune"],
+                    cwd=str(self.project_dir),
+                    capture_output=True, timeout=10,
+                )
+            except Exception:
+                pass  # Best-effort
+
         # Atomically grab and clear the engine reference to prevent re-entry
         engine = self._engine
         self._engine = None
