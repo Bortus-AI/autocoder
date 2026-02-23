@@ -237,19 +237,8 @@ def _get_research_progress(project_dir: Path) -> dict:
         }
 
     try:
-        # Clear engine cache to ensure fresh connection
-        from api.research_database import _engine_cache
-        cache_key = str(db_path.resolve())
-        if cache_key in _engine_cache:
-            _engine_cache[cache_key].dispose()
-            del _engine_cache[cache_key]
-
         session = get_research_session(db_path)
         try:
-            # Force WAL checkpoint to see latest data from other processes (MCP server)
-            from sqlalchemy import text
-            session.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
-
             progress = session.query(ResearchProgress).first()
             if progress:
                 return {

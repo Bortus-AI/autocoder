@@ -141,11 +141,85 @@ DANGEROUS_COMMANDS = {
 }
 
 
+def _quote_aware_split(command_string: str, delimiters: list[str]) -> list[str]:
+    """
+    Split a command string on shell delimiters while respecting quotes.
+
+    Unlike regex-based splitting, this properly handles delimiters that
+    appear inside quoted strings (e.g., docker exec sh -c "cmd1; cmd2").
+
+    Args:
+        command_string: The shell command to split
+        delimiters: Delimiter strings to split on, sorted longest-first
+                    internally to avoid partial matches (e.g., || before |)
+
+    Returns:
+        List of command segments with whitespace stripped
+    """
+    # Sort longest-first so '||' is matched before '|', '&&' before '&'
+    delimiters = sorted(delimiters, key=len, reverse=True)
+
+    segments = []
+    current: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    length = len(command_string)
+
+    while i < length:
+        ch = command_string[i]
+
+        # Handle escape sequences (preserve both the backslash and next char)
+        if ch == '\\' and i + 1 < length:
+            current.append(ch)
+            current.append(command_string[i + 1])
+            i += 2
+            continue
+
+        # Track quote state
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            current.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            current.append(ch)
+            i += 1
+            continue
+
+        # Only split on delimiters when outside quotes
+        if not in_single and not in_double:
+            matched = False
+            for delim in delimiters:
+                if command_string[i:i + len(delim)] == delim:
+                    segment = ''.join(current).strip()
+                    if segment:
+                        segments.append(segment)
+                    current = []
+                    i += len(delim)
+                    matched = True
+                    break
+            if matched:
+                continue
+
+        current.append(ch)
+        i += 1
+
+    # Add final segment
+    segment = ''.join(current).strip()
+    if segment:
+        segments.append(segment)
+
+    return segments
+
+
 def split_command_segments(command_string: str) -> list[str]:
     """
     Split a compound command into individual command segments.
 
     Handles command chaining (&&, ||, ;) but not pipes (those are single commands).
+    Uses quote-aware splitting so delimiters inside quoted strings are preserved.
 
     Args:
         command_string: The full shell command
@@ -153,22 +227,7 @@ def split_command_segments(command_string: str) -> list[str]:
     Returns:
         List of individual command segments
     """
-    import re
-
-    # Split on && and || while preserving the ability to handle each segment
-    # This regex splits on && or || that aren't inside quotes
-    segments = re.split(r"\s*(?:&&|\|\|)\s*", command_string)
-
-    # Further split on semicolons
-    result = []
-    for segment in segments:
-        sub_segments = re.split(r'(?<!["\'])\s*;\s*(?!["\'])', segment)
-        for sub in sub_segments:
-            sub = sub.strip()
-            if sub:
-                result.append(sub)
-
-    return result
+    return _quote_aware_split(command_string, ["&&", "||", ";"])
 
 
 def _extract_primary_command(segment: str) -> str | None:
@@ -225,16 +284,34 @@ def extract_commands(command_string: str) -> list[str]:
     """
     commands = []
 
-    # shlex doesn't treat ; as a separator, so we need to pre-process
+    # Use quote-aware splitting so semicolons and newlines inside quoted
+    # strings (e.g., docker exec sh -c "node -e '...;...'") are not
+    # treated as command separators. Newlines are command separators in
+    # shell (like ;), so they must be split on when unquoted.
+    segments = _quote_aware_split(command_string, [";", "\n"])
 
-    # Split on semicolons that aren't inside quotes (simple heuristic)
-    # This handles common cases like "echo hello; ls"
-    segments = re.split(r'(?<!["\'])\s*;\s*(?!["\'])', command_string)
+    heredoc_delimiter = None  # Track heredoc state across segments
 
     for segment in segments:
         segment = segment.strip()
         if not segment:
             continue
+
+        # If we're inside a heredoc body, skip until the closing delimiter
+        if heredoc_delimiter is not None:
+            if segment == heredoc_delimiter:
+                heredoc_delimiter = None  # Heredoc ended
+            continue
+
+        # Skip shell comments
+        if segment.startswith("#"):
+            continue
+
+        # Detect heredoc start (<<DELIM, << 'DELIM', <<"DELIM", <<-DELIM)
+        # and mark subsequent segments as heredoc body to skip
+        heredoc_match = re.search(r'<<-?\s*["\']?(\w+)["\']?', segment)
+        if heredoc_match:
+            heredoc_delimiter = heredoc_match.group(1)
 
         try:
             tokens = shlex.split(segment)

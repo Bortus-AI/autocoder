@@ -622,16 +622,11 @@ def create_client(
 
         print("[Context] Applying custom compaction instructions (preserve workflow state, discard verbose content)")
 
-        # The SDK's HookSpecificOutput union type does not yet include a
-        # PreCompactHookSpecificOutput variant, but the CLI protocol accepts
-        # {"hookEventName": "PreCompact", "customInstructions": "..."}.
-        # The dict is serialized to JSON and sent to the CLI process directly,
-        # so the runtime behavior is correct despite the type mismatch.
+        # PreCompact has no hookSpecificOutput variant in the SDK's
+        # discriminated union. Use systemMessage to inject compaction guidance
+        # into the context — the CLI surfaces this as a system reminder.
         return SyncHookJSONOutput(
-            hookSpecificOutput={  # type: ignore[typeddict-item]
-                "hookEventName": "PreCompact",
-                "customInstructions": compaction_guidance,
-            }
+            systemMessage=compaction_guidance,
         )
 
     # PROMPT CACHING: The Claude Code CLI applies cache_control breakpoints internally.
