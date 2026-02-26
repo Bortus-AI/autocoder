@@ -555,6 +555,9 @@ Use `playwright-cli` commands for browser interaction. Key commands:
 """
 
 
+CURRENT_MIGRATION_VERSION = 1
+
+
 def _get_migration_version(project_dir: Path) -> int:
     """Read the migration version from .autoforge/.migration_version."""
     from autoforge_paths import get_autoforge_dir

@@ -27,6 +27,7 @@ import { DependencyGraph } from './components/DependencyGraph'
 import { KeyboardShortcutsHelp } from './components/KeyboardShortcutsHelp'
 import { ThemeSelector } from './components/ThemeSelector'
 import { ResearchProgressView, ResearchResultsView, ReanalyzeCodebaseModal } from './components/research'
+import { TooltipProvider } from './components/ui/tooltip'
 import { ResetProjectModal } from './components/ResetProjectModal'
 import { ReinitializeFeaturesModal } from './components/ReinitializeFeaturesModal'
 import { ProjectSetupRequired } from './components/ProjectSetupRequired'
@@ -339,6 +340,7 @@ function App() {
   }
 
   return (
+    <TooltipProvider>
     <Routes>
       {/* Research routes */}
       <Route path="/research/:projectName" element={<ResearchProgressRoute />} />
@@ -773,6 +775,7 @@ function App() {
     </div>
       } />
     </Routes>
+    </TooltipProvider>
   )
 }
 
